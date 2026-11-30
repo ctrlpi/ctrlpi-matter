@@ -1,0 +1,148 @@
+{
+    "name": "MatterTestBridge",
+    "api-key": "your-secret-key",
+    "agents": [
+        {
+            "name": "local",
+            "ip": "127.0.0.1",
+            "port": 12314,
+            "api-key": "your-secret-key",
+            "default": true
+        }
+    ],
+    "devices": [
+        {
+            "name": "Test Light",
+            "device": "lightbulb",
+            "gpio": 26,
+            "agent": "local"
+        },
+        {
+            "name": "Test Relay",
+            "device": "outlet",
+            "gpio": 19,
+            "reversed": true,
+            "script": "On:  test_pin.sh   fast",
+            "agent": "local"
+        },
+        {
+            "name": "Test Switch",
+            "device": "switch",
+            "gpio": 20,
+            "pulse": true,
+            "duration": 1,
+            "agent": "local"
+        },
+        {
+            "name": "Test Lock",
+            "device": "lock",
+            "gpio": 21,
+            "duration": 1,
+            "agent": "local"
+        },
+        {
+            "name": "Test Valve",
+            "device": "valve",
+            "gpio": 22,
+            "agent": "local"
+        },
+        {
+            "name": "Test Shades",
+            "device": "shades",
+            "gpio": 23,
+            "duration": 0.3,
+            "timeToOpen": 2,
+            "timeToClose": 2,
+            "agent": "local"
+        },
+        {
+            "name": "Test Garage",
+            "device": "garagedoor",
+            "gpio": 24,
+            "duration": 1,
+            "timeToOpen": 1,
+            "timeToClose": 1,
+            "agent": "local"
+        },
+        {
+            "name": "Test Sprinkler",
+            "device": "irrigation",
+            "zones": [
+                { "name": "Lawn", "gpio": 25, "duration": 1 }
+            ],
+            "agent": "local"
+        },
+        {
+            "name": "Test Contact",
+            "device": "contact",
+            "gpio": 13,
+            "pullup": "up",
+            "agent": "local"
+        },
+        {
+            "name": "Test Leak",
+            "device": "leak",
+            "gpio": 13,
+            "agent": "local"
+        },
+        {
+            "name": "Test CO",
+            "device": "monoxide",
+            "gpio": 5,
+            "agent": "local"
+        },
+        {
+            "name": "Test Temp",
+            "device": "temperature",
+            "sensor": "labtemp.cpu",
+            "interval": 2,
+            "agent": "local"
+        },
+        {
+            "name": "Test Humidity",
+            "device": "humidity",
+            "sensor": "labhum",
+            "interval": 2,
+            "agent": "local"
+        },
+        {
+            "name": "Test Lux",
+            "device": "lux",
+            "sensor": "lablux",
+            "interval": 2,
+            "agent": "local"
+        },
+        {
+            "name": "Test Attic",
+            "device": "temperature",
+            "script": "sensor-value.sh",
+            "interval": 2,
+            "agent": "local"
+        },
+        {
+            "name": "Test Rain",
+            "device": "rain",
+            "gpio": 16,
+            "agent": "local"
+        },
+        {
+            "name": "Test Freeze",
+            "device": "freeze",
+            "gpio": 17,
+            "agent": "local"
+        },
+        {
+            "name": "Test Pressure",
+            "device": "pressure",
+            "sensor": "labpres",
+            "interval": 2,
+            "agent": "local"
+        },
+        {
+            "name": "Test Unknown",
+            "device": "toaster",
+            "gpio": 27,
+            "agent": "local"
+        }
+    ]
+}

@@ -1,0 +1,20 @@
+# Dependencies
+node_modules/
+
+# Secrets & local config
+.env
+config.json
+agents-config.json
+matter-config.json
+matter.json
+
+# Logs
+*.log
+
+# Matter runtime state
+.matter/
+.matter-storage/
+
+# macOS
+.DS_Store
+._*
