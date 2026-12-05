@@ -32,9 +32,13 @@ import { MatterController } from "../matter-controller.js";
 import { AgentClient, expectedRaw } from "../gpio-check.js";
 
 Logger.level = LogLevel.ERROR;
-const loopbackInterface = Object.entries(os.networkInterfaces()).find(([, addresses]) =>
-    addresses.some(address => address.internal && address.family === "IPv4"))?.[0];
-Environment.default.vars.set("mdns.networkInterface", loopbackInterface);
+// The test controller and the bridge share one mDNS interface: loopback, so the tests stay off the
+// LAN. Windows loopback has no multicast, so there it is the first active IPv4 adapter.
+// The controller pairs with the bridge at that interface's IPv4 address, the one mDNS reports.
+const [mdnsInterface, mdnsIp] = Object.entries(os.networkInterfaces()).flatMap(([name, addresses]) => addresses
+    .filter(address => address.family === "IPv4" && address.internal === (process.platform !== "win32"))
+    .map(address => [name, address.address]))[0] ?? [];
+Environment.default.vars.set("mdns.networkInterface", mdnsInterface);
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PROJECT_DIR = resolve(__dirname, "..");
@@ -689,7 +693,7 @@ before(async () => {
         await agent.configSensor("test-attic", "sensor-value.sh");
 
 
-        bridgeProcess = spawn(process.execPath, ['ctrlpi-matter.js', '--config', TEST_DIR, '--no-scan'], { cwd: PROJECT_DIR, stdio: 'inherit', env: { ...process.env, MOCK_PORT: '12315', MATTER_STORAGE_PATH: join(TEST_DIR, 'storage'), MATTER_MDNS_NETWORKINTERFACE: loopbackInterface } });
+        bridgeProcess = spawn(process.execPath, ['ctrlpi-matter.js', '--config', TEST_DIR, '--no-scan'], { cwd: PROJECT_DIR, stdio: 'inherit', env: { ...process.env, MOCK_PORT: '12315', MATTER_STORAGE_PATH: join(TEST_DIR, 'storage'), MATTER_MDNS_NETWORKINTERFACE: mdnsInterface } });
 
         // Wait for matter.json to be written by the bridge
         let matterConfig;
@@ -705,7 +709,7 @@ before(async () => {
         controller = new MatterController();
         await controller.start();
         await sleep(3000);
-        await controller.commission(matterConfig.manualPairingCode, { knownAddress: { type: "udp", ip: "127.0.0.1", port: 5540 } });
+        await controller.commission(matterConfig.manualPairingCode, { knownAddress: { type: "udp", ip: mdnsIp, port: 5540 } });
 
 
         for (const e of controller.bridgedEndpoints()) {

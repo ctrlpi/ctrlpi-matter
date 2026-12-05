@@ -1,6 +1,6 @@
 {
   "name": "ctrlpi-matter",
-  "version": "0.9.52",
+  "version": "0.9.53",
   "description": "Matter bridge for ctrlPi GPIO agents on Raspberry Pi, Pico W and ESP32: Apple Home, Google Home, Alexa and Home Assistant",
   "main": "ctrlpi-matter.js",
   "files": [
