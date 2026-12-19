@@ -244,18 +244,22 @@ async function testSwitchPulse() {
 
 // Fail-secure lock (type 0): unlocking pulses the pin, and the lock follows the strike
 // back to locked when the pulse ends.
-// A pulsed pin carries init 0, so the agent claims it at rest (reversed or not); a held pin
-// (light, outlet, valve) gets no init, so a claim leaves its state alone.
+// A pulsed pin carries init 0, so the agent claims it at rest (reversed or not); a held
+// switch-like pin (light, outlet) carries init "last", so it comes back as it was when the
+// agent restarts; a valve gets no init.
 async function testPulsedPinsInitZero() {
     const gpios = (await agent.readConfig()).gpios || {};
     for (const pin of [PIN_SWITCH, PIN_LOCK, PIN_GARAGE, PIN_ZONE]) {
         const cfg = gpios[String(pin)];
         assert.ok(cfg && cfg.init === 0, `GPIO ${pin} config: expected init 0, read ${JSON.stringify(cfg)}`);
     }
-    for (const pin of [PIN_LIGHT, PIN_RELAY, PIN_VALVE]) {
+    // Held switch-like pins come back as they were when the agent restarts; a valve gets no init.
+    for (const pin of [PIN_LIGHT, PIN_RELAY]) {
         const cfg = gpios[String(pin)];
-        assert.ok(cfg && !("init" in cfg), `GPIO ${pin} config: expected no init, read ${JSON.stringify(cfg)}`);
+        assert.ok(cfg && cfg.init === "last", `GPIO ${pin} config: expected init "last", read ${JSON.stringify(cfg)}`);
     }
+    const valve = gpios[String(PIN_VALVE)];
+    assert.ok(valve && !("init" in valve), `GPIO ${PIN_VALVE} config: expected no init, read ${JSON.stringify(valve)}`);
 }
 
 async function testLockUnlock() {
@@ -624,7 +628,7 @@ const TESTS = [
     [`pin script: the outlet's script is pushed canonical to GPIO ${PIN_RELAY}, none on GPIO ${PIN_LIGHT}`, testRelayPinScript],
     ["reversed outlet: off() → onOff false", testRelayOff],
     ["pulsed switch: on, agent reverts, Matter follows back to off", testSwitchPulse],
-    ["pulsed pins (switch, lock, garage, zone) get init 0, held pins none", testPulsedPinsInitZero],
+    ["pulsed pins (switch, lock, garage, zone) get init 0, held switch-like pins init last, a valve none", testPulsedPinsInitZero],
     ["lock: unlockDoor() → Unlocked, unlock pin pulsed", testLockUnlock],
     ["lock: fail-secure relocks when the pulse ends", testLockRelocks],
     ["lock: lockDoor() → Locked, nothing driven", testLockLock],

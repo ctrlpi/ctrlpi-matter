@@ -353,7 +353,7 @@ async function main() {
         }
         handlers.push(handler);
         for (const pin of handler.watchedPins()) {
-            gpio.watchPin(device.agent, pin, (event) => handler.onEvent(event));
+            gpio.watchPin(device.agent, pin, (event) => handler.onEvent(event), { checked: device.device !== "button" });
         }
     }
 
@@ -361,6 +361,10 @@ async function main() {
     // configure its pins and read its starting state. An agent that cannot be reached is tried
     // again every 2 minutes (SETUP_RETRY), or as soon as it sends an event.
     const setUp = new Set(), settingUp = new Set(), unreachable = new Set();
+    // Every device of an agent is shown as reachable or not, following the agent.
+    const showReachable = (name, up) => {
+        for (const handler of handlers.filter(h => h.agentName === name)) handler.setReachable(up);
+    };
     const setUpAgent = async (name) => {
         if (settingUp.has(name)) return;
         settingUp.add(name);
@@ -371,6 +375,8 @@ async function main() {
                 const say = unreachable.has(name) ? () => {} : console.warn;
                 unreachable.add(name);
                 say(`[GPIO] Could not reach agent '${name}' to set it up: ${e.message}. Retrying every ${SETUP_RETRY / 60_000} minutes.`);
+                gpio.markUnreachable(name);
+                showReachable(name, false);
                 return;
             }
             unreachable.delete(name);
@@ -382,6 +388,8 @@ async function main() {
                     console.error(`[CONFIG] Could not configure '${handler.name}' on agent '${name}': ${e.message}`);
                 }
             }
+            await gpio.rememberPins(name);
+            showReachable(name, true);
         } finally {
             settingUp.delete(name);
         }
@@ -390,7 +398,17 @@ async function main() {
         setUpAgent(name).catch(e => console.error(`[GPIO] Could not set up agent '${name}': ${e.message}`));
     });
     const agentNames = [...new Set(handlers.map(h => h.agentName).filter(Boolean))];
+    // An agent that stops answering is shown unreachable; one that comes back is set up again
+    // (callback, pins and a fresh read of every device) and shown reachable once that is done.
+    gpio.onReachability((name, up) => {
+        if (!agentNames.includes(name)) return;   // an agent no device uses is never set up
+        if (!up) showReachable(name, false);
+        else setUpAgent(name).catch(e => console.error(`[GPIO] Could not set up agent '${name}': ${e.message}`));
+    });
     await Promise.all(agentNames.map(setUpAgent));
+    gpio.startHealthChecks(agentNames);
+    const pinCheck = gpio.pinCheckMinutes(config);
+    if (pinCheck > 0) gpio.startPinChecks(agentNames, pinCheck, (name) => setUp.has(name));
     setInterval(() => {
         for (const name of agentNames) {
             if (!setUp.has(name)) setUpAgent(name).catch(e => console.error(`[GPIO] Could not set up agent '${name}': ${e.message}`));

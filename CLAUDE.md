@@ -167,13 +167,20 @@ Behaviour worth knowing before touching a class (all of it from the plugin, thro
   5 s later (Matter has nowhere to show one).
 - **Lock**: `lockType` 0 fail-secure (pulse to unlock, relocks itself after `duration` + 0.5 s),
   1 fail-safe (held), 2 motorized (`closeGpio` locks). `doorSensor` fails a lock command while the
-  door is open, `lockedSensor` drives the lock state.
+  door is open, `lockedSensor` drives the lock state. A fail-safe lock with no `lockedSensor` takes its
+  state from its own pin: read at setup (1 locked, 0 unlocked; locked if the read fails) and
+  `watched`, so a write from another client, or the agent's restart, is followed.
 - **Shades**: position timed from `timeToOpen` / `timeToClose`, 0 (closed) to 100 (open)
   internally as in the plugin; Matter's lift is `(100 - position) * 100`. A part-way target sends a
   stop, and so does `stopMotion`. Pulse mode (default) can use one input; `pulse: false` needs
   `closeGpio`.
 - **Valve**: `valveDuration` (minutes) is the `defaultOpenDuration`; an `open` command's own
-  `openDuration` wins. `displayType` is validated and ignored.
+  `openDuration` wins. `displayType` is validated and ignored. The run time goes to the agent as the write's `duration`, so the valve
+  still closes if the bridge restarts mid-run; the bridge's own timer stays as a backup. The agent
+  restores the level from before the write, so an open valve given a new run is closed first (one
+  write of the closed level), and the run's revert ends closed. A latching
+  valve (`valveType` 2) with `inUseGpio` takes `active` from that sensor, at setup and on every
+  event, so a valve moved by hand shows where it is.
 - **Button**: a press is decided within 3 s of its 1: a second 1 is a double press, a 0 after
   1.5 s a long press, otherwise a single press. The decided press is replayed on the Switch
   cluster's `rawPosition` (`longPressDelay` 500 ms, `multiPressDelay` 300 ms), and matter.js's
@@ -199,8 +206,12 @@ the garage relay, a latching valve's two relays, the shades relays, the irrigati
 `lockType` 0 or 2 lock) also carries `init: 0`, so every claim of it (a config change, the
 agent's own restart) starts it at rest. Without it a re-claim can leave a reversed pin at 1 (on
 the Pi 5 the line comes back low), and the agent's `max` then puts every pulse back to that 1,
-since it restores the level from before the write. A held pin (`max` 0) gets no `init`, so a
-claim never forces its state.
+since it restores the level from before the write. A held switch-like pin (a switch, outlet,
+light or fan not in `pulse` mode) and a fail-safe lock's pin carry `init: "last"`: the agent saves
+the level on every write and restores it when it starts, so a light that was on, or a maglock that
+was locked, comes back as it was after the agent reboots. A valve's held pin gets no `init`, so it
+comes back closed: an agent reboot mid-run would otherwise reopen it with no `duration` running.
+On the first start after this changed, each of those pins is reconfigured once to add the `init`.
 
 - **Pin script** (`script` on a device with a `gpio`; on a measured device `script` stays the sensor script): validated and stored in the agents' canonical form by `pinScriptError()` / `canonicalPinScript()` in `validation.js` (`[on:|off:]<file> [args]`, no space after the prefix). `BaseAccessory.configurePin()` adds it to the push for the device's own `gpio` only, through `pinScriptToPush()` in `agent-api.js`: the device's script, or `""` to clear one the agent still has on that pin (read from the baseline), or nothing, so an agent older than 0.9.50 never gets the field. `pinMatches()` compares `script` as `(have || "") === (value || "")`. Tests: `test/pin-script.test.js` and the rig's Test Relay (`testRelayPinScript`).
 
@@ -224,17 +235,36 @@ logs on failure). `watchPin(agent, gpio, cb)` registers an event handler.
 - **Setup and retry** - `setUpAgent()` in `ctrlpi-matter.js` runs `pushCallback()` and then
   `configureAgent()` on every device of that agent. An agent that could not be reached is
   tried again every 2 minutes (`SETUP_RETRY`).
+- **Reachability** - each agent's reachability is tracked here: a request that gets no answer
+  is a miss, two in a row (`MISSES_TO_DOWN`) mark the agent unreachable, and any answer or
+  authenticated event marks it reachable again. `startHealthChecks()` asks every agent with
+  devices for `/hello` each minute, and an agent that could not be set up is `markUnreachable()`
+  at once. `onReachability()` listeners hear the changes: going down, every endpoint of its devices gets `bridgedDeviceBasicInformation.reachable: false` (`setReachable()`; matter.js sends `reachableChanged` itself, so Apple Home shows No Response and Google Home Offline); coming back,
+  `setUpAgent()` runs again (callback, pins, a fresh read of every device) and they are shown
+  reachable once it is done. Tests: `test/reachability.test.js`.
+- **Pin check** - every `pin-check` minutes (top level; default 10, 0 off, at most 1440,
+  `pinCheckMinutes()`) `startPinChecks()` reads all pins of each agent that is set up and reachable,
+  one `GET /gpio/read` per agent. `lastValues` holds the last value seen of each watched pin, from
+  `rememberPins()` after setup and from every authenticated event. A pin whose value differs goes
+  to its handlers as if its event had arrived, and is logged as missed. `watchPin(..., { checked:
+  false })` leaves a pin out (buttons: a value is not a press). Tests: `test/pin-check.test.js`.
+- **Callback host** - `callbackHost()` gives `webhook-host`, or the LAN address looked up on every
+  `pushCallback()` (`detectLanIp()`, which returns null rather than `127.0.0.1`). With neither the
+  push throws, so the agent is retried later instead of being sent a loopback URL.
 - **Self-healing** - an event from an agent in the map that has no key (it was offline at
   startup, still posting with an old key) is refused with 401 and triggers `setUpAgent()` for it
-  (`onUnconfiguredAgent()`); the agent's own retry 30 s later lands.
+  (`onUnconfiguredAgent()`); the agent's own retry 20 s later lands.
 - **Callback authentication** - the listener checks the `Api-Key` header against the key issued
   to that agent **before** it touches the payload. Anything else gets 401 and a
   `[SECURITY] Cyber attack: ...` line naming the source IP. Only a wrong key, or a name that is not
-  in the agent map, is logged as an attack.
+  in the agent map, is logged as an attack. For `KEY_GRACE` (60 s) after a push, the agent's
+  previous key and the new one are both accepted (`allowFor()`, `acceptsKey()`; a timer deletes
+  each): an event queued with the old key, and its retries, or one sent with the new key before
+  the bridge read it back, would otherwise be refused. Tests: `test/key-grace.test.js`.
 
 **Webhook listener:** one HTTP server (port `webhook-port`, default `8317`; the homekit bridge
 uses `8316` and the homebridge-ctrlpi plugin `8318`, so all can run on one host; host
-`webhook-host` or the auto-detected LAN IP), bound in `init()` before any device registers, so the
+`webhook-host` or the LAN IP, see Callback host above), bound in `init()` before any device registers, so the
 port is open from the start. Each agent's `bridges.matter` is `.../webhook?agent=<name>`; an
 event is routed to its handlers by `(agent, gpio)`, the agent name taken from the URL (falling
 back to the payload's `agent`). The agent must be able to reach this process inbound.

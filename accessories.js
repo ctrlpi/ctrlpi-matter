@@ -121,6 +121,14 @@ class CtrlPiDevice {
         return {};
     }
 
+    // Shown as reachable or not in the controllers (Apple Home: No Response, Google Home:
+    // Offline). matter.js sends the reachableChanged event itself.
+    setReachable(up) {
+        for (const endpoint of Object.values(this.endpoints)) {
+            this.push({ bridgedDeviceBasicInformation: { reachable: up } }, endpoint);
+        }
+    }
+
     // Publish new state. Never awaited by a command (see the top of the file).
     push(state, endpoint = this.endpoint) {
         if (!endpoint) return;
@@ -246,7 +254,8 @@ class SwitchLikeDevice extends CtrlPiDevice {
             // A pulse is timed by the AGENT: `max` caps how long the pin may stay driven,
             // so a bridge restart mid-pulse cannot leave the pin latched on.
             max: this.device.pulse ? (this.device.duration ?? 2) : 0,
-            ...(this.device.pulse ? { init: 0 } : {}),
+            // A held pin (no pulse) carries `init: "last"`: the agent saves its level on every write and restores it when it starts, so a light that was on is still on after the agent reboots.
+            init: this.device.pulse ? 0 : "last",
         });
         // Read, never write: a restart must not touch an output.
         const pin = await this.readPin(this.device.gpio);
@@ -805,6 +814,8 @@ class ValveDevice extends CtrlPiDevice {
                 watched: true,
             });
             this.inUse = (await this.readPin(this.device.inUseGpio)).value === 1;
+            // A latching valve's relays say nothing about where it is: its position sensor does.
+            if (this.wiring === 2) this.active = this.inUse;
         }
         if (this.wiring !== 2) {
             const pin = await this.readPin(this.device.gpio);
@@ -830,7 +841,15 @@ class ValveDevice extends CtrlPiDevice {
             } else {
                 // Normally-open wiring energises the relay to SHUT the valve.
                 const level = this.wiring === 1 ? (open ? 0 : 1) : (open ? 1 : 0);
-                await this.writePin(this.device.gpio, level);
+                // The run time goes to the agent as `duration`, so the valve still closes when the
+                // bridge restarts mid-run. The timer below stays as a backup.
+                const runSeconds = open ? (seconds || 0) : 0;
+                if (runSeconds > 0 && this.active) {
+                    // An open valve given a new run is closed first: the agent's `duration` restores the
+                    // level from before the write, so without it the valve would stay open when the run ends.
+                    await this.writePin(this.device.gpio, 1 - level);
+                }
+                await this.writePin(this.device.gpio, level, runSeconds > 0 ? runSeconds * 1000 : undefined);
             }
         });
         this.active = open;
@@ -860,6 +879,11 @@ class ValveDevice extends CtrlPiDevice {
         if (event.gpio === this.device.inUseGpio) {
             this.inUse = event.value === 1;
             this.log(`in use changed to ${this.inUse}`);
+            if (this.wiring === 2) {
+                // A latching valve's position sensor is its state, including when it is moved by hand.
+                this.active = this.inUse;
+                if (!this.active) this.scheduleAutoClose(false);
+            }
             this.publish();
             return;
         }
@@ -926,7 +950,14 @@ class LockDevice extends CtrlPiDevice {
     }
 
     watchedPins() {
-        return [this.device.lockedSensor, this.device.doorSensor].filter(pin => pin !== undefined);
+        return [this.device.lockedSensor, this.device.doorSensor, this.followsPin ? this.device.gpio : undefined]
+            .filter(pin => pin !== undefined);
+    }
+
+    // A fail-safe lock (type 1) with no locked sensor: its held pin is its state, so the pin is
+    // watched and every change to it (a write from elsewhere, the agent's restart) is followed.
+    get followsPin() {
+        return this.wiring === 1 && this.device.lockedSensor === undefined;
     }
 
     async configureAgent() {
@@ -952,7 +983,9 @@ class LockDevice extends CtrlPiDevice {
             // Type 0 is pulse-to-unlock (momentary), type 2 pulsed, type 1 hold-to-lock.
             // For the pulsed types the agent caps the pin at the pulse length; type 1 has no cap.
             max: this.wiring === 1 ? 0 : (this.device.duration ?? 3),
-            ...(this.wiring === 1 ? {} : { init: 0 }),
+            // A fail-safe lock's held pin carries `init: "last"`, so it comes back locked or unlocked as it was when the agent reboots.
+            init: this.wiring === 1 ? "last" : 0,
+            ...(this.followsPin ? { watched: true } : {}),
         });
 
         if (this.device.doorSensor !== undefined) {
@@ -984,6 +1017,16 @@ class LockDevice extends CtrlPiDevice {
                 return;
             } catch (e) {
                 this.warn(`could not read lock sensor, assuming locked: ${e.message}`);
+            }
+        }
+        // A fail-safe maglock with no locked sensor: its held pin is its state (1 = powered = locked).
+        if (this.device.lockedSensor === undefined && this.wiring === 1) {
+            try {
+                const pin = await this.readPin(this.device.gpio);
+                this.setCurrent(pin.value === 1 ? LOCK.SECURED : LOCK.UNSECURED);
+                return;
+            } catch (e) {
+                this.warn(`could not read the lock pin, assuming locked: ${e.message}`);
             }
         }
         // No locked sensor (or it could not be read): assume locked at startup.
@@ -1042,8 +1085,8 @@ class LockDevice extends CtrlPiDevice {
             this.doorClosed = event.value === 1;
             return;
         }
-        if (event.gpio === this.device.lockedSensor) {
-            // 1 = bolt thrown (`lockedSensorReversed` flips it). Follow the bolt, including when it was moved by hand.
+        if (event.gpio === this.device.lockedSensor || (this.followsPin && event.gpio === this.device.gpio)) {
+            // 1 = bolt thrown (`lockedSensorReversed` flips it), or a fail-safe lock's pin held on. Follow the bolt, including when it was moved by hand.
             this.setCurrent(event.value === 1 ? LOCK.SECURED : LOCK.UNSECURED);
         }
     }

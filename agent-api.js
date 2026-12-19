@@ -37,8 +37,24 @@ const CALLBACK_KEY_FIELD = CALLBACK_FIELD + "_key";
 // The key issued to each agent, set only once the agent has echoed the callback URL and key
 // back. An agent missing here is set up again the next time it sends an event.
 const agentKeys = new Map();       // agent name -> the key this process issued it
+// While a new key is pushed, an agent may still send the old one (an event queued earlier, and
+// its retries) or already send the new one before the bridge has read it back. Both are
+// accepted for KEY_GRACE after the push, then forgotten: a timer deletes each one.
+const KEY_GRACE = 60_000;
+const graceKeys = new Map();       // agent name -> Set of keys accepted for now
+
+export function allowFor(agentName, key, ms = KEY_GRACE) {
+    if (!key) return;
+    if (!graceKeys.has(agentName)) graceKeys.set(agentName, new Set());
+    graceKeys.get(agentName).add(key);
+    setTimeout(() => graceKeys.get(agentName)?.delete(key), ms).unref();
+}
+
+export function acceptsKey(agentName, key, expected = agentKeys.get(agentName)) {
+    return !!key && (key === expected || !!graceKeys.get(agentName)?.has(key));
+}
 let listener = null;
-let webhookBase = "http://127.0.0.1:8317";
+let webhookHost = null;            // `webhook-host` from the config, else looked up on every push
 let webhookPort = 8317;
 
 // ── REST client to an agent (Pi, Pico or ESP32, same wire format) ───
@@ -47,7 +63,10 @@ let webhookPort = 8317;
 async function agentFetch(agent, path, { method = "GET", body } = {}) {
     if (!agent.ip) {
         const ip = await locateAgent(agent.name, agent.port);
-        if (!ip) throw new Error(`agent '${agent.name}' was not found on the network`);
+        if (!ip) {
+            noteMiss(agent.name);
+            throw new Error(`agent '${agent.name}' was not found on the network`);
+        }
         agent.ip = ip;
         agent.found = true;
     }
@@ -62,13 +81,74 @@ async function agentFetch(agent, path, { method = "GET", body } = {}) {
         res = await fetch(`http://${agent.ip}:${agent.port}${path}`, opts);
     } catch (e) {
         if (agent.found) agent.ip = null;
+        noteMiss(agent.name);
         throw e;
     }
+    noteAnswer(agent.name);   // any status is an answer
     if (!res.ok) {
         const text = await res.text().catch(() => "");
         throw new Error(`${res.status} ${path} ${text}`.trim());
     }
     return res.json().catch(() => ({}));
+}
+
+// ── Reachability ─────────────────────────────────────────────────────
+// Whether each agent answers. A request that gets no answer (the periodic /hello included) is a
+// miss, and MISSES_TO_DOWN in a row mark the agent unreachable, so one lost packet changes
+// nothing. Any answer, or an event carrying its key, marks it reachable again. Listeners hear
+// only the changes.
+const MISSES_TO_DOWN = 2;
+const HEALTH_INTERVAL = 60_000;
+const reach = new Map();             // agent name -> { up, misses }
+const reachListeners = [];
+
+export function onReachability(fn) {
+    reachListeners.push(fn);
+}
+
+export function isReachable(name) {
+    return reach.get(name)?.up !== false;
+}
+
+function reachOf(name) {
+    if (!reach.has(name)) reach.set(name, { up: true, misses: 0 });
+    return reach.get(name);
+}
+
+function changeReach(name, up) {
+    const r = reachOf(name);
+    if (r.up === up) return;
+    r.up = up;
+    console.log(`[GPIO] Agent '${name}' is ${up ? "reachable again" : "unreachable"}`);
+    for (const fn of reachListeners) fn(name, up);
+}
+
+function noteAnswer(name) {
+    reachOf(name).misses = 0;
+    changeReach(name, true);
+}
+
+function noteMiss(name) {
+    if (++reachOf(name).misses >= MISSES_TO_DOWN) changeReach(name, false);
+}
+
+// An agent that could not be set up counts as unreachable at once.
+export function markUnreachable(name) {
+    reachOf(name).misses = MISSES_TO_DOWN;
+    changeReach(name, false);
+}
+
+// Asks each named agent for /hello every `intervalMs`, so one that stops answering (or comes
+// back) is noticed without waiting for a command.
+export function startHealthChecks(names, intervalMs = HEALTH_INTERVAL) {
+    const timer = setInterval(() => {
+        for (const name of names) {
+            const agent = agentMap.get(name);
+            if (agent) agentFetch(agent, "/hello").catch(() => {});
+        }
+    }, intervalMs);
+    timer.unref();
+    return timer;
 }
 
 // A fresh 12-character key per agent, generated on every start and held only in memory. The
@@ -92,7 +172,7 @@ function detectLanIp() {
                     }
                 }
             } catch { /* ignore */ }
-            resolve("127.0.0.1");
+            resolve(null);   // no LAN address (yet): never 127.0.0.1, an agent would post to itself
         };
 
         const s = createSocket("udp4");
@@ -147,8 +227,7 @@ export async function init(config, { locate } = {}) {
     if (!defaultAgent && agentMap.size) defaultAgent = agentMap.values().next().value;
 
     webhookPort = config["webhook-port"] || 8317;
-    const host = config["webhook-host"] || (await detectLanIp());
-    webhookBase = `http://${host}:${webhookPort}`;
+    webhookHost = config["webhook-host"] || null;
     // The listener is bound before any device registers a watched pin, so its port is open
     // from the start.
     ensureListener();
@@ -287,10 +366,81 @@ export async function readSensor(agentName, sensor, field = []) {
 // ── Events ───────────────────────────────────────────────────────────
 // Watched pins have no push channel of their own: the agent POSTs every change to the
 // URL in its `bridges.matter` field. Register the handler for one (agent, gpio).
-export function watchPin(agentName, gpioNumber, callback) {
+// `checked: false` leaves the pin out of the pin check (a button: a value is not a press).
+export function watchPin(agentName, gpioNumber, callback, { checked = true } = {}) {
     const key = `${agentName}:${gpioNumber}`;
     if (!watchRegistry.has(key)) watchRegistry.set(key, []);
     watchRegistry.get(key).push(callback);
+    if (checked) {
+        if (!checkRegistry.has(key)) checkRegistry.set(key, []);
+        checkRegistry.get(key).push(callback);
+    }
+}
+
+// ── Pin check ────────────────────────────────────────────────────────
+// Every `pin-check` minutes one read of all pins per agent that is set up and reachable. A
+// watched pin whose value differs from the last one seen (from an event, the read after setup or
+// an earlier check) goes to its handlers as if its event had arrived: that event was missed.
+const checkRegistry = new Map();   // "agent:gpio" -> callbacks the check feeds
+const lastValues = new Map();      // "agent:gpio" -> last value seen
+
+// The minutes between reads of every watched pin: `pin-check` (default 10, 0 = off, at most 1440).
+export function pinCheckMinutes(config) {
+    if (config["pin-check"] === undefined) return 10;
+    const n = config["pin-check"];
+    if (Number.isInteger(n) && n >= 0 && n <= 1440) return n;
+    console.warn(`[CONFIG] "pin-check" must be whole minutes from 0 to 1440: using 10.`);
+    return 10;
+}
+
+export async function readAllPins(agentName) {
+    return agentFetch(agentOrThrow(agentName), "/gpio/read");
+}
+
+// The value of every checked pin as setup left it, the starting point for the checks.
+export async function rememberPins(agentName) {
+    try {
+        for (const [gpio, pin] of Object.entries(await readAllPins(agentName) || {})) {
+            const key = `${agentName}:${gpio}`;
+            if (checkRegistry.has(key)) lastValues.set(key, Number(pin.value));
+        }
+    } catch {
+        // the next setup or check fills it in
+    }
+}
+
+export async function checkPins(agentName) {
+    let pins;
+    try {
+        pins = await readAllPins(agentName) || {};
+    } catch {
+        return;   // a miss: reachability counts it
+    }
+    for (const [gpio, pin] of Object.entries(pins)) {
+        const key = `${agentName}:${gpio}`;
+        const cbs = checkRegistry.get(key);
+        if (!cbs) continue;
+        const value = Number(pin.value);
+        const last = lastValues.get(key);
+        lastValues.set(key, value);
+        if (last === undefined || last === value) continue;
+        console.log(`[GPIO] Pin check: ${agentName} GPIO ${gpio} is now ${value} (its event was missed)`);
+        const event = { ...pin, agent: agentName, gpio: Number(gpio), value };
+        for (const cb of cbs) {
+            try { cb(event); } catch (e) { console.error(`[GPIO] Error handling a pin check: ${e.message}`); }
+        }
+    }
+}
+
+// Runs checkPins() every `minutes` for each named agent `ready(name)` allows and that is reachable.
+export function startPinChecks(names, minutes, ready) {
+    const timer = setInterval(() => {
+        for (const name of names) {
+            if (ready(name) && isReachable(name)) checkPins(name);
+        }
+    }, minutes * 60_000);
+    timer.unref();
+    return timer;
 }
 
 // Called with an agent's name when an event arrives from one of ours that never took our
@@ -300,6 +450,15 @@ export function onUnconfiguredAgent(fn) {
     needsSetup = fn;
 }
 
+// The host agents post events to: `webhook-host`, else this machine's LAN address now. Looked up on
+// every push, so a bridge that started before the network came up gets its address by the next
+// setup (every 2 minutes). With no address it throws, and the agent counts as not set up yet.
+export async function callbackHost(lookup = detectLanIp) {
+    const host = webhookHost || await lookup();
+    if (!host) throw new Error("this host has no LAN address yet, so the agent would have nowhere to send events");
+    return host;
+}
+
 // Points the agent's `bridges.matter` callback at our listener with a fresh key, then reads
 // the config back: the agent counts as set up only when it echoes both (an agent older than
 // 0.9.9 answers 200 and keeps neither). The read also refreshes the baseline its pins are
@@ -307,8 +466,10 @@ export function onUnconfiguredAgent(fn) {
 // the fields.
 export async function pushCallback(agentName) {
     const agent = agentOrThrow(agentName);
-    const url = `${webhookBase}/webhook?agent=${encodeURIComponent(agentName)}`;
+    const url = `http://${await callbackHost()}:${webhookPort}/webhook?agent=${encodeURIComponent(agentName)}`;
     const bridgeKey = newBridgeKey();
+    allowFor(agentName, bridgeKey);
+    allowFor(agentName, agentKeys.get(agentName));
     await agentFetch(agent, "/config/update", {
         method: "POST",
         body: { bridges: { [CALLBACK_FIELD]: url, [CALLBACK_KEY_FIELD]: bridgeKey } },
@@ -345,7 +506,7 @@ function ensureListener() {
             // An event is used only when it carries the key this process issued that agent.
             const expected = agentName ? agentKeys.get(agentName) : undefined;
             const given = req.headers["api-key"] || "";
-            if (!expected || given !== expected) {
+            if (!acceptsKey(agentName, given, expected)) {
                 if (!expected && agentMap.has(agentName)) {
                     // A known agent that has not taken our URL and key yet: refuse this event
                     // and set the agent up now. Its retry carries the new key.
@@ -361,8 +522,10 @@ function ensureListener() {
             }
             res.writeHead(200, { "Content-Type": "application/json" });
             res.end("{}");
+            noteAnswer(agentName);
             if (body.gpio == null) return;
             const event = { ...body, gpio: Number(body.gpio), value: Number(body.value) };
+            lastValues.set(`${agentName}:${event.gpio}`, event.value);
 
             const cbs = watchRegistry.get(`${agentName}:${event.gpio}`);
             if (cbs) {
@@ -371,7 +534,7 @@ function ensureListener() {
         });
     });
     listener.on("error", e => console.error(`[GPIO] webhook listener error: ${e.message}`));
-    listener.listen(webhookPort, () => console.log(`[GPIO] Webhook listener on ${webhookBase}/webhook`));
+    listener.listen(webhookPort, () => console.log(`[GPIO] Webhook listener on port ${webhookPort}`));
 }
 
 export function cleanup() {

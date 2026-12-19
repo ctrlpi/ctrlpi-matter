@@ -1,7 +1,7 @@
 # ctrlPi Matter Bridge
 
 [![Platform: Cross-Platform](https://img.shields.io/badge/platform-Cross--Platform-006400.svg)](#install)
-[![Version 0.9.53](https://img.shields.io/badge/version-0.9.53-blue.svg)](https://github.com/ctrlpi/ctrlpi-matter/tags)
+[![Version 0.9.71](https://img.shields.io/badge/version-0.9.71-blue.svg)](https://github.com/ctrlpi/ctrlpi-matter/tags)
 [![Node 20+](https://img.shields.io/badge/node-20%2B-blue.svg)](https://nodejs.org/)
 [![Auth: Api-Key](https://img.shields.io/badge/auth-Api--Key-orange.svg)](#authentication)
 [![Agents: Pi, Pico & ESP32](https://img.shields.io/badge/agents-Pi%2C%20Pico%20%26%20ESP32-006400.svg)](#install)
@@ -295,6 +295,7 @@ Every device is checked when the bridge starts: a device that breaks a rule is s
 | `rescan` | `60` | Background discovery interval in minutes, `0` to disable. |
 | `api-key` | `your-secret-key` | The key for an agent that has no `api_key` of its own. |
 | `sensor-interval` | `900` | Seconds between readings for a polled device with no `interval`. |
+| `pin-check` | `10` | Minutes between reads of every watched pin, so a change whose event was missed still shows. `0` to disable, up to `1440`. |
 | `webhook-port` | `8317` | Port of the bridge's event listener. |
 | `webhook-host` | this machine's LAN address | The address the agents send their events to. |
 
